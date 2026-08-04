@@ -88,10 +88,65 @@ defmodule Plausible.SSRFTest do
       assert SSRF.get("http://good.example/") == {:error, :invalid_url}
     end
 
+    test "stops reading a body that exceeds max_body_length" do
+      expect_no_dns_lookup()
+
+      Req.Test.stub(__MODULE__, fn conn ->
+        Plug.Conn.send_resp(conn, 200, String.duplicate("a", 1_000))
+      end)
+
+      assert SSRF.get("https://93.184.216.34/",
+               plug: {Req.Test, __MODULE__},
+               max_body_length: 100
+             ) == {:error, :response_too_large}
+    end
+
+    test "returns a body that fits within max_body_length" do
+      expect_no_dns_lookup()
+
+      Req.Test.stub(__MODULE__, fn conn -> Plug.Conn.send_resp(conn, 200, "ok") end)
+
+      assert {:ok, %Req.Response{status: 200, body: "ok"}} =
+               SSRF.get("https://93.184.216.34/",
+                 plug: {Req.Test, __MODULE__},
+                 max_body_length: 100
+               )
+    end
+
     test "refuses a host whose DNS answer is a private address" do
       stub_dns(%{"evil.example" => {[{169, 254, 169, 254}], []}})
 
       assert SSRF.get("https://evil.example/") == {:error, :restricted_address}
+    end
+
+    test "fetches an explicitly trusted private HTTPS host" do
+      stub_dns(%{"internal.example" => {[{127, 0, 0, 1}], []}})
+
+      Req.Test.stub(__MODULE__, fn conn ->
+        assert {"host", "internal.example"} in conn.req_headers
+        Plug.Conn.send_resp(conn, 200, "private response")
+      end)
+
+      assert {:ok, %Req.Response{status: 200, body: "private response"}} =
+               SSRF.get("https://internal.example/",
+                 plug: {Req.Test, __MODULE__},
+                 trusted_hosts: ["internal.example"]
+               )
+    end
+
+    test "does not follow redirects in trusted-host mode" do
+      stub_dns(%{"internal.example" => {[{127, 0, 0, 1}], []}})
+
+      Req.Test.stub(__MODULE__, fn conn ->
+        conn
+        |> Plug.Conn.put_resp_header("location", "https://internal.example/favicon.png")
+        |> Plug.Conn.send_resp(302, "")
+      end)
+
+      assert SSRF.get("https://internal.example/",
+               plug: {Req.Test, __MODULE__},
+               trusted_hosts: ["internal.example"]
+             ) == {:error, :redirect_not_followed}
     end
   end
 
