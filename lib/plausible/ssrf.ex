@@ -10,6 +10,7 @@ defmodule Plausible.SSRF do
           | :dns_resolution_failed
           | :restricted_address
           | :redirect_not_followed
+          | :response_too_large
 
   @redirect_statuses [301, 302, 303, 307, 308]
   @default_receive_timeout :timer.seconds(5)
@@ -37,14 +38,20 @@ defmodule Plausible.SSRF do
   only if all are allowed
   """
   @spec resolve_host(String.t()) :: {:ok, [:inet.ip_address()]} | {:error, error_reason()}
-  def resolve_host(host) when is_binary(host) do
+  def resolve_host(host) when is_binary(host), do: resolve_host(host, [])
+
+  # Trusted hosts may resolve to private addresses. They are still resolved and
+  # pinned like any other host, so DNS rebinding is not possible.
+  defp resolve_host(host, trusted_hosts) do
+    trusted? = String.downcase(host) in trusted_hosts
+
     case :inet.parse_address(to_charlist(host)) do
       {:ok, ip} ->
-        validate_ips([ip])
+        validate_ips([ip], trusted?)
 
       {:error, :einval} ->
         if String.contains?(host, ".") do
-          host |> dns_lookup() |> validate_ips()
+          host |> dns_lookup() |> validate_ips(trusted?)
         else
           {:error, :invalid_host}
         end
@@ -67,6 +74,9 @@ defmodule Plausible.SSRF do
   @spec get(String.t(), keyword()) ::
           {:ok, Req.Response.t()} | {:error, error_reason() | Exception.t()}
   def get(url, opts \\ []) do
+    {trusted_hosts, opts} = Keyword.pop(opts, :trusted_hosts, [])
+    trusted_hosts = Enum.map(trusted_hosts, &String.downcase/1)
+
     opts =
       opts
       |> Keyword.put_new(:retry, :safe_transient)
@@ -80,7 +90,7 @@ defmodule Plausible.SSRF do
       |> Keyword.delete(:follow_redirects)
 
     with {:ok, uri} <- parse_url(url),
-         {:ok, ips} <- resolve_host(uri.host),
+         {:ok, ips} <- resolve_host(uri.host, trusted_hosts),
          {:ok, resp} <- do_request(uri, hd(ips), opts) do
       handle_response(resp)
     end
@@ -103,6 +113,7 @@ defmodule Plausible.SSRF do
     host = uri.host
     pinned_url = %{uri | host: ip |> :inet.ntoa() |> to_string()}
     {cacerts, opts} = Keyword.pop(opts, :cacerts)
+    {max_body_length, opts} = Keyword.pop(opts, :max_body_length)
 
     opts
     |> Keyword.merge(
@@ -112,8 +123,33 @@ defmodule Plausible.SSRF do
       finch: finch_opts(pinned_url, host, ip, cacerts),
       redirect: false
     )
+    |> limit_body(max_body_length)
     |> Req.request()
+    |> case do
+      {:ok, %Req.Response{body: {:body_too_large, _size}}} -> {:error, :response_too_large}
+      result -> result
+    end
   end
+
+  defp limit_body(opts, nil), do: opts
+
+  defp limit_body(opts, max_body_length) do
+    Keyword.put(opts, :into, &read_body(&1, &2, max_body_length, 0))
+  end
+
+  # Req handles status/headers itself when `:into` is a function, so only data
+  # messages reach this callback.
+  defp read_body({:data, data}, {req, resp}, max_body_length, size) do
+    size = size + byte_size(data)
+
+    if size > max_body_length do
+      {:halt, {req, %{resp | body: {:body_too_large, size}}}}
+    else
+      {:cont, {req, %{resp | body: resp.body <> data}}}
+    end
+  end
+
+  defp read_body(_message, acc, _max_body_length, _size), do: {:cont, acc}
 
   # One pool per IP and hostname, carrying the hostname for the certificate
   # check. Idle pools stop on their own.
@@ -156,11 +192,11 @@ defmodule Plausible.SSRF do
     a ++ aaaa
   end
 
-  defp validate_ips([]) do
-    {:error, :dns_resolution_failed}
-  end
+  defp validate_ips([], _trusted?), do: {:error, :dns_resolution_failed}
 
-  defp validate_ips(ips) do
+  defp validate_ips(ips, true), do: {:ok, ips}
+
+  defp validate_ips(ips, false) do
     if Enum.all?(ips, &@ip_check.allowed?(&1)) do
       {:ok, ips}
     else
