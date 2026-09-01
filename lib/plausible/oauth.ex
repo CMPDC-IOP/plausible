@@ -39,7 +39,7 @@ defmodule Plausible.OAuth do
   metadata and sent as `iss` in every [authorization response](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-v2-1#name-authorization-response).
   """
   @spec issuer() :: String.t()
-  def issuer(), do: PlausibleWeb.Endpoint.url()
+  def issuer(), do: PlausibleWeb.URL.base_url()
 
   @spec access_token_ttl_seconds() :: pos_integer()
   def access_token_ttl_seconds(), do: @access_token_ttl_seconds
